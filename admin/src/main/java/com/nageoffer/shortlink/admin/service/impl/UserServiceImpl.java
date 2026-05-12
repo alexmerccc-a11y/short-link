@@ -50,6 +50,13 @@ import static com.nageoffer.shortlink.admin.common.enums.UserErrorCodeEnum.USER_
 @RequiredArgsConstructor
 public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements UserService {
 
+    /*
+     * 用户模块的几个关键协作对象：
+     * 1. BloomFilter：判断用户名是否“可能存在”，降低无效用户名反复查库的压力。
+     * 2. Redisson：在注册、分组创建等并发场景里做分布式锁。
+     * 3. Redis：保存用户登录态，本项目使用的是 Redis Token，而不是 JWT。
+     * 4. GroupService：用户注册成功后会自动创建默认分组，这是用户和短链分组模块的衔接点。
+     */
     private final RBloomFilter<String> userRegisterCachePenetrationBloomFilter;
     private final RedissonClient redissonClient;
     private final StringRedisTemplate stringRedisTemplate;
@@ -70,6 +77,8 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
 
     @Override
     public Boolean hasUsername(String username) {
+        // 布隆过滤器返回 true 表示“可能存在”，返回 false 表示“一定不存在”。
+        // 所以这里取反：true 代表该用户名可注册，false 代表用户名大概率已存在。
         return !userRegisterCachePenetrationBloomFilter.contains(username);
     }
 
@@ -78,6 +87,8 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
         if (!hasUsername(requestParam.getUsername())) {
             throw new ClientException(USER_NAME_EXIST);
         }
+        // 注册是高并发入口：同一用户名必须串行处理，避免多个请求同时插入。
+        // 数据库唯一索引仍然保留，用于兜底处理锁失效、误判或并发边界问题。
         RLock lock = redissonClient.getLock(LOCK_USER_REGISTER_KEY + requestParam.getUsername());
         if (!lock.tryLock()) {
             throw new ClientException(USER_NAME_EXIST);
@@ -87,7 +98,9 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
             if (inserted < 1) {
                 throw new ClientException(USER_SAVE_ERROR);
             }
+            // 注册成功后再写入布隆过滤器。布隆过滤器不能删除，所以只适合“已注册用户名”这种单向增长场景。
             userRegisterCachePenetrationBloomFilter.add(requestParam.getUsername());
+            // SaaS 短链系统中，短链必须挂在某个分组下；新用户注册后先创建默认分组。
             groupService.saveGroup(requestParam.getUsername(), "默认分组");
         } catch (DuplicateKeyException ex) {
             throw new ClientException(USER_EXIST);
@@ -108,6 +121,8 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
 
     @Override
     public UserLoginRespDTO login(UserLoginReqDTO requestParam) {
+        // 登录必须先验证本次提交的用户名和密码。
+        // 不能先查登录态缓存后直接返回 token，否则只要某个 username 已登录，错误密码也可能复用旧 token。
         LambdaQueryWrapper<UserDO> queryWrapper = Wrappers.lambdaQuery(UserDO.class)
                 .eq(UserDO::getUsername, requestParam.getUsername())
                 .eq(UserDO::getPassword, requestParam.getPassword())
@@ -116,8 +131,14 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
         if (userDO == null) {
             throw new ClientException("用户不存在");
         }
+        // 登录态缓存结构：
+        // Redis Hash key = short-link:login:{username}
+        // Hash field    = token
+        // Hash value    = 用户信息 JSON
+        // 这里查询该用户是否已有可复用登录态。注意：这是“认证通过之后”的登录态复用。
         Map<Object, Object> hasLoginMap = stringRedisTemplate.opsForHash().entries(USER_LOGIN_KEY + requestParam.getUsername());
         if (CollUtil.isNotEmpty(hasLoginMap)) {
+            // 重复登录时复用旧 token，并刷新登录态过期时间。
             stringRedisTemplate.expire(USER_LOGIN_KEY + requestParam.getUsername(), 30L, TimeUnit.MINUTES);
             String token = hasLoginMap.keySet().stream()
                     .findFirst()
@@ -132,6 +153,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
          *  Key：token标识
          *  Val：JSON 字符串（用户信息）
          */
+        // 首次登录生成随机 token。token 本身不携带用户信息，真正的会话数据保存在 Redis。
         String uuid = UUID.randomUUID().toString();
         stringRedisTemplate.opsForHash().put(USER_LOGIN_KEY + requestParam.getUsername(), uuid, JSON.toJSONString(userDO));
         stringRedisTemplate.expire(USER_LOGIN_KEY + requestParam.getUsername(), 30L, TimeUnit.MINUTES);
@@ -140,12 +162,15 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
 
     @Override
     public Boolean checkLogin(String username, String token) {
+        // 该方法是登录态判断的最小单元；网关过滤器中也实现了同样的 Redis 查询逻辑。
         return stringRedisTemplate.opsForHash().get(USER_LOGIN_KEY + username, token) != null;
     }
 
     @Override
     public void logout(String username, String token) {
         if (checkLogin(username, token)) {
+            // 当前实现按 username 删除整个登录态 key，因此会让该用户所有 token 同时失效。
+            // 如果未来要支持多端独立退出，应把 Redis key 设计成 short-link:token:{token}。
             stringRedisTemplate.delete(USER_LOGIN_KEY + username);
             return;
         }

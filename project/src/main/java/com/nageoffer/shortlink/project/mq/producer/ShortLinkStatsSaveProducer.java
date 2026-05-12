@@ -34,6 +34,7 @@ public class ShortLinkStatsSaveProducer {
      * 发送延迟消费短链接统计
      */
     public void send(Map<String, String> producerMap) {
+        // keys 是这条统计消息的业务幂等标识，消费者会用它防止 RocketMQ 重复投递导致重复累加。
         String keys = UUID.randomUUID().toString();
         producerMap.put("keys", keys);
         Message<Map<String, String>> build = MessageBuilder
@@ -42,6 +43,7 @@ public class ShortLinkStatsSaveProducer {
                 .build();
         SendResult sendResult;
         try {
+            // 跳转接口只等待消息投递结果，不在用户请求线程里同步写统计表。
             sendResult = rocketMQTemplate.syncSend(statsSaveTopic, build, 2000L);
             log.info("[消息访问统计监控] 消息发送结果：{}，消息ID：{}，消息Keys：{}", sendResult.getSendStatus(), sendResult.getMsgId(), keys);
         } catch (Throwable ex) {

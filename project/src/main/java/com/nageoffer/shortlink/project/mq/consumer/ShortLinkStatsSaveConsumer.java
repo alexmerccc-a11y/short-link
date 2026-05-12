@@ -82,6 +82,7 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
     @Override
     public void onMessage(Map<String, String> producerMap) {
         String keys = producerMap.get("keys");
+        // 消费者先抢占幂等标识：第一次处理返回 true，重复投递返回 false。
         if (!messageQueueIdempotentHandler.isMessageProcessed(keys)) {
             // 判断当前的这个消息流程是否执行完成
             if (messageQueueIdempotentHandler.isAccomplish(keys)) {
@@ -110,11 +111,13 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
 
     public void actualSaveShortLinkStats(String fullShortUrl, String gid, ShortLinkStatsRecordDTO statsRecord) {
         fullShortUrl = Optional.ofNullable(fullShortUrl).orElse(statsRecord.getFullShortUrl());
+        // 访问统计读取 gid 时，要和“短链变更分组”的写操作互斥，避免统计写到旧分组。
         RReadWriteLock readWriteLock = redissonClient.getReadWriteLock(String.format(LOCK_GID_UPDATE_KEY, fullShortUrl));
         RLock rLock = readWriteLock.readLock();
         rLock.lock();
         try {
             if (StrUtil.isBlank(gid)) {
+                // 缓存命中时跳转链路可能拿不到 gid，这里通过跳转表反查所属分组。
                 LambdaQueryWrapper<ShortLinkGotoDO> queryWrapper = Wrappers.lambdaQuery(ShortLinkGotoDO.class)
                         .eq(ShortLinkGotoDO::getFullShortUrl, fullShortUrl);
                 ShortLinkGotoDO shortLinkGotoDO = shortLinkGotoMapper.selectOne(queryWrapper);
@@ -133,6 +136,7 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
                     .gid(gid)
                     .date(new Date())
                     .build();
+            // 基础统计表按 fullShortUrl + gid + date + hour 做唯一维度，Mapper 内部执行累加写入。
             linkAccessStatsMapper.shortLinkStats(linkAccessStatsDO);
             Map<String, Object> localeParamMap = new HashMap<>();
             localeParamMap.put("key", statsLocaleAmapKey);
@@ -200,7 +204,9 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
                     .gid(gid)
                     .fullShortUrl(fullShortUrl)
                     .build();
+            // 访问日志保留明细，用于分页查看访问记录；上面的多张统计表用于图表聚合展示。
             linkAccessLogsMapper.insert(linkAccessLogsDO);
+            // 同步更新短链主体表上的累计 PV/UV/UIP，列表页可以直接展示汇总值。
             shortLinkMapper.incrementStats(gid, fullShortUrl, 1, statsRecord.getUvFirstFlag() ? 1 : 0, statsRecord.getUipFirstFlag() ? 1 : 0);
             LinkStatsTodayDO linkStatsTodayDO = LinkStatsTodayDO.builder()
                     .todayPv(1)
@@ -210,6 +216,7 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
                     .fullShortUrl(fullShortUrl)
                     .date(new Date())
                     .build();
+            // 今日统计表服务于“列表页今日访问数据”，避免每次都扫历史日志。
             linkStatsTodayMapper.shortLinkTodayState(linkStatsTodayDO);
         } catch (Throwable ex) {
             log.error("短链接访问量统计异常", ex);

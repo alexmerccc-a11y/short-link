@@ -31,6 +31,13 @@ import java.util.List;
 @FeignClient(value = "short-link-project", url = "${aggregation.remote-url:}")
 public interface ShortLinkActualRemoteService {
 
+    /*
+     * Admin 模块是“后管入口”，Project 模块是“短链业务实际执行者”。
+     * 这里用 Feign 把两个模块串起来：
+     * 1. 微服务模式下，value = short-link-project 走 Nacos 服务发现。
+     * 2. 聚合服务模式下，aggregation.remote-url 指向本机聚合服务，等价于同进程调用 HTTP 接口。
+     */
+
     /**
      * 创建短链接
      *

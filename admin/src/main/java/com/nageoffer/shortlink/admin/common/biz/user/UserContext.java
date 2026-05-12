@@ -14,6 +14,10 @@ public final class UserContext {
 
     /**
      * <a href="https://github.com/alibaba/transmittable-thread-local" />
+     *
+     * UserContext 是当前请求的“用户身份快照”。业务代码通过静态方法读取当前用户，
+     * 避免 Controller、Service、Mapper 之间反复传递 username/userId。
+     * 这里使用 TransmittableThreadLocal，是为了在异步或线程池场景中也能传递上下文。
      */
     private static final ThreadLocal<UserInfoDTO> USER_THREAD_LOCAL = new TransmittableThreadLocal<>();
 
