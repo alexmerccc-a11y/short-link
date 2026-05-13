@@ -24,19 +24,48 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * SpringCloud Gateway Token 拦截器
- * 
+ * Spring Cloud Gateway 的登录态校验过滤器工厂。
+ *
+ * <p>这个类继承的是 {@link AbstractGatewayFilterFactory}，所以它不是自动拦截所有请求的
+ * {@code GlobalFilter}，而是“路由级过滤器”：只有在 gateway 的 route.filters 中配置了
+ * TokenValidate 过滤器的路由，才会执行这里的逻辑。</p>
+ *
+ * <p>本项目的认证方案是 Redis Token：</p>
+ * <ul>
+ *     <li>客户端请求头携带 username 和 token；</li>
+ *     <li>网关用 username 拼出 Redis key：short-link:login:{username}；</li>
+ *     <li>再用 token 作为 Hash field 查询用户 JSON；</li>
+ *     <li>查到说明登录态有效，查不到说明未登录或 token 过期。</li>
+ * </ul>
+ *
+ * <p>它体现了一个常见微服务边界设计：认证在 Gateway 做，业务服务只接收网关注入的可信用户信息，
+ * 不让每个业务服务都重复解析 token。</p>
  */
 @Component
 public class TokenValidateGatewayFilterFactory extends AbstractGatewayFilterFactory<Config> {
 
     private final StringRedisTemplate stringRedisTemplate;
 
+    /**
+     * 构造过滤器工厂，并声明配置对象类型。
+     *
+     * <p>{@code super(Config.class)} 是 GatewayFilterFactory 的关键写法。
+     * Gateway 会根据这个类型把 YAML 中的配置绑定成 Config，再传给 {@link #apply(Config)}。</p>
+     */
     public TokenValidateGatewayFilterFactory(StringRedisTemplate stringRedisTemplate) {
         super(Config.class);
         this.stringRedisTemplate = stringRedisTemplate;
     }
 
+    /**
+     * 根据路由配置创建真正执行请求过滤的 GatewayFilter。
+     *
+     * <p>你可以把这个方法理解成“过滤器工厂的组装阶段”：
+     * apply 方法在路由加载时执行，返回的 lambda 才会在每次请求进来时执行。</p>
+     *
+     * @param config 当前路由的过滤器配置，主要包括白名单路径
+     * @return 每次请求都会执行的过滤器逻辑
+     */
     @Override
     public GatewayFilter apply(Config config) {
         return (exchange, chain) -> {
@@ -77,6 +106,17 @@ public class TokenValidateGatewayFilterFactory extends AbstractGatewayFilterFact
         };
     }
 
+    /**
+     * 判断当前请求是否属于网关认证白名单。
+     *
+     * <p>这里同时支持两类白名单：</p>
+     * <ul>
+     *     <li>配置文件中的路径前缀白名单，适合登录、公开查询等接口；</li>
+     *     <li>代码硬编码的注册接口，因为注册本身发生在登录前。</li>
+     * </ul>
+     *
+     * <p>生产系统更推荐把硬编码注册接口也下沉到配置文件中，便于环境间调整。</p>
+     */
     private boolean isPathInWhiteList(String requestPath, String requestMethod, List<String> whitePathList) {
         // 配置白名单用于登录、检查用户名等公开接口；注册接口在这里额外硬编码放行。
         return (!CollectionUtils.isEmpty(whitePathList) && whitePathList.stream().anyMatch(requestPath::startsWith)) || (Objects.equals(requestPath, "/api/short-link/admin/v1/user") && Objects.equals(requestMethod, "POST"));

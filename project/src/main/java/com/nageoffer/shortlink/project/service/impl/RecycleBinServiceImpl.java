@@ -24,8 +24,16 @@ import static com.nageoffer.shortlink.project.common.constant.RedisKeyConstant.G
 import static com.nageoffer.shortlink.project.common.constant.RedisKeyConstant.GOTO_SHORT_LINK_KEY;
 
 /**
- * 回收站管理接口实现层
- * 
+ * 回收站服务实现。
+ *
+ * <p>短链接状态可以理解为三层：</p>
+ * <ul>
+ *     <li>enableStatus = 0：正常可用；</li>
+ *     <li>enableStatus = 1：进入回收站，不允许跳转；</li>
+ *     <li>delFlag = 1 且 delTime != 0：从回收站移除，逻辑删除。</li>
+ * </ul>
+ *
+ * <p>每次状态变化都要考虑 Redis 跳转缓存，否则数据库状态变了但用户访问仍命中旧缓存。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -35,6 +43,7 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
 
     @Override
     public void saveRecycleBin(RecycleBinSaveReqDTO requestParam) {
+        // 正常短链 -> 回收站：只更新 enableStatus，不物理删除数据。
         LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .eq(ShortLinkDO::getGid, requestParam.getGid())
@@ -44,11 +53,13 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
                 .enableStatus(1)
                 .build();
         baseMapper.update(shortLinkDO, updateWrapper);
+        // 移入回收站后必须删除跳转缓存，否则用户仍可能命中 Redis 跳转到原始链接。
         stringRedisTemplate.delete(String.format(GOTO_SHORT_LINK_KEY, requestParam.getFullShortUrl()));
     }
 
     @Override
     public IPage<ShortLinkPageRespDTO> pageShortLink(ShortLinkRecycleBinPageReqDTO requestParam) {
+        // 回收站查询按 gidList 限定范围，避免跨分组或跨用户查询数据。
         LambdaQueryWrapper<ShortLinkDO> queryWrapper = Wrappers.lambdaQuery(ShortLinkDO.class)
                 .in(ShortLinkDO::getGid, requestParam.getGidList())
                 .eq(ShortLinkDO::getEnableStatus, 1)
@@ -64,6 +75,7 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
 
     @Override
     public void recoverRecycleBin(RecycleBinRecoverReqDTO requestParam) {
+        // 回收站 -> 正常短链：enableStatus 改回 0。
         LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .eq(ShortLinkDO::getGid, requestParam.getGid())
@@ -73,11 +85,13 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
                 .enableStatus(0)
                 .build();
         baseMapper.update(shortLinkDO, updateWrapper);
+        // 如果之前访问过回收站短链，可能留下 notfound 空值缓存；恢复时需要删除。
         stringRedisTemplate.delete(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, requestParam.getFullShortUrl()));
     }
 
     @Override
     public void removeRecycleBin(RecycleBinRemoveReqDTO requestParam) {
+        // 从回收站移除：记录 delTime 并设置 delFlag，实现可追溯的逻辑删除。
         LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .eq(ShortLinkDO::getGid, requestParam.getGid())

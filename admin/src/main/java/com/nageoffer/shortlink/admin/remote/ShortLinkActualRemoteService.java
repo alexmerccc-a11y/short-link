@@ -25,8 +25,16 @@ import org.springframework.web.bind.annotation.RequestParam;
 import java.util.List;
 
 /**
- * 短链接中台远程调用服务
- * 
+ * admin 调用 project 的 Feign 客户端。
+ *
+ * <p>它是理解微服务改造的关键接口：admin 不直接操作 project 的表，也不复制短链业务逻辑，
+ * 而是通过 HTTP/Feign 调用 project 暴露的接口。</p>
+ *
+ * <p>{@code @FeignClient(value = "short-link-project", url = "${aggregation.remote-url:}")} 支持两种运行方式：</p>
+ * <ul>
+ *     <li>微服务部署：不配置 url，通过服务名 short-link-project 走注册中心；</li>
+ *     <li>聚合部署：配置 aggregation.remote-url，让 Feign 调本机或指定地址。</li>
+ * </ul>
  */
 @FeignClient(value = "short-link-project", url = "${aggregation.remote-url:}")
 public interface ShortLinkActualRemoteService {

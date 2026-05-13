@@ -9,8 +9,11 @@ import org.springframework.stereotype.Component;
 import java.util.List;
 
 /**
- * 跳转域名白名单配置文件
- * 
+ * 原始链接跳转域名白名单配置。
+ *
+ * <p>短链接系统天然具备“把短域名跳到任意 URL”的能力，如果不加限制，演示环境很容易被用于恶意跳转。
+ * 这个配置类把 application.yaml 中的 short-link.goto-domain.white-list 绑定成 Java 对象，
+ * 创建短链时由 ShortLinkServiceImpl 校验。</p>
  */
 @Data
 @Component

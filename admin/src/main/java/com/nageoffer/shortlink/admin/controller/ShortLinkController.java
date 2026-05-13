@@ -26,8 +26,13 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 /**
- * 短链接后管控制层
- * 
+ * 管理端短链接 HTTP 接口。
+ *
+ * <p>admin 模块面向后台管理页面，但短链的真实创建、修改、查询逻辑在 project 模块。
+ * 所以这个 Controller 更像“后管门面”：接收后台请求，再通过 {@link ShortLinkActualRemoteService}
+ * 转发到 project。</p>
+ *
+ * <p>这样拆分后，admin 关注用户、分组、权限和页面入口；project 关注短链核心能力。</p>
  */
 @RestController(value = "shortLinkControllerByAdmin")
 @RequiredArgsConstructor
@@ -36,7 +41,9 @@ public class ShortLinkController {
     private final ShortLinkActualRemoteService shortLinkActualRemoteService;
 
     /**
-     * 创建短链接
+     * 后台创建短链接。
+     *
+     * <p>请求从 admin 路径进入，但实际调用 project 的 /api/short-link/v1/create。</p>
      */
     @PostMapping("/api/short-link/admin/v1/create")
     public Result<ShortLinkCreateRespDTO> createShortLink(@RequestBody ShortLinkCreateReqDTO requestParam) {
@@ -44,7 +51,10 @@ public class ShortLinkController {
     }
 
     /**
-     * 批量创建短链接
+     * 后台批量创建短链接并导出 Excel。
+     *
+     * <p>这是 admin 层相对 project 层多出来的展示能力：project 返回批量结果，
+     * admin 负责把结果写成 Excel 响应给浏览器下载。</p>
      */
     @SneakyThrows
     @PostMapping("/api/short-link/admin/v1/create/batch")
@@ -57,7 +67,9 @@ public class ShortLinkController {
     }
 
     /**
-     * 修改短链接
+     * 后台修改短链接。
+     *
+     * <p>真实修改逻辑在 project，admin 只做接口透传。</p>
      */
     @PostMapping("/api/short-link/admin/v1/update")
     public Result<Void> updateShortLink(@RequestBody ShortLinkUpdateReqDTO requestParam) {
@@ -66,7 +78,9 @@ public class ShortLinkController {
     }
 
     /**
-     * 分页查询短链接
+     * 后台分页查询短链接。
+     *
+     * <p>把请求对象拆成 Feign 所需的 query 参数，调用 project 的分页接口。</p>
      */
     @GetMapping("/api/short-link/admin/v1/page")
     public Result<Page<ShortLinkPageRespDTO>> pageShortLink(ShortLinkPageReqDTO requestParam) {

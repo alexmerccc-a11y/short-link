@@ -22,8 +22,10 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import java.util.Optional;
 
 /**
- * 全局异常处理器
- * 
+ * project 模块全局异常处理器。
+ *
+ * <p>短链创建、跳转、统计等业务抛出的异常会统一在这里转换成 Result。
+ * 对外保持稳定的错误响应格式，内部仍然可以用异常中断业务流程。</p>
  */
 @Component
 @Slf4j
@@ -31,7 +33,7 @@ import java.util.Optional;
 public class GlobalExceptionHandler {
 
     /**
-     * 拦截参数验证异常
+     * 拦截参数验证异常。
      */
     @SneakyThrows
     @ExceptionHandler(value = MethodArgumentNotValidException.class)
@@ -46,7 +48,7 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 拦截应用内抛出的异常
+     * 拦截应用内主动抛出的业务异常。
      */
     @ExceptionHandler(value = {AbstractException.class})
     public Result abstractException(HttpServletRequest request, AbstractException ex) {
@@ -59,7 +61,7 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 拦截未捕获异常
+     * 拦截未捕获异常。
      */
     @ExceptionHandler(value = Throwable.class)
     public Result defaultErrorHandler(HttpServletRequest request, Throwable throwable) {
@@ -67,6 +69,9 @@ public class GlobalExceptionHandler {
         return Results.failure();
     }
 
+    /**
+     * 拼接完整请求 URL，方便错误日志定位。
+     */
     private String getUrl(HttpServletRequest request) {
         if (StringUtils.isEmpty(request.getQueryString())) {
             return request.getRequestURL().toString();

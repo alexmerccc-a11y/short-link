@@ -51,8 +51,19 @@ import static com.nageoffer.shortlink.project.common.constant.RedisKeyConstant.L
 import static com.nageoffer.shortlink.project.common.constant.ShortLinkConstant.AMAP_REMOTE_URL;
 
 /**
- * 短链接监控状态保存消息队列消费者
- * 
+ * 短链接访问统计消息消费者。
+ *
+ * <p>消费者把一次短链访问拆成多类统计写入：</p>
+ * <ul>
+ *     <li>基础访问统计：PV、UV、UIP、小时、星期；</li>
+ *     <li>地域统计：通过高德 IP 定位解析省市；</li>
+ *     <li>客户端统计：浏览器、操作系统、设备、网络；</li>
+ *     <li>访问日志：保存明细记录；</li>
+ *     <li>短链主体汇总：累计 PV/UV/UIP；</li>
+ *     <li>今日统计：列表页展示今日访问数据。</li>
+ * </ul>
+ *
+ * <p>它还处理两个关键工程问题：RocketMQ 重复投递的幂等控制，以及短链变更分组时的读写锁互斥。</p>
  */
 @Slf4j
 @Component
@@ -81,6 +92,7 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
 
     @Override
     public void onMessage(Map<String, String> producerMap) {
+        // RocketMQ 可能重复投递消息，所以业务处理前必须先做幂等判断。
         String keys = producerMap.get("keys");
         // 消费者先抢占幂等标识：第一次处理返回 true，重复投递返回 false。
         if (!messageQueueIdempotentHandler.isMessageProcessed(keys)) {
@@ -109,6 +121,16 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
         messageQueueIdempotentHandler.setAccomplish(keys);
     }
 
+    /**
+     * 实际保存一次短链接访问的各类统计数据。
+     *
+     * <p>这个方法故意集中写多张表，是为了让一次访问的统计维度在同一个消费流程中完成。
+     * 如果未来访问量继续增大，可以进一步拆分成多个 Topic 或批量聚合写入。</p>
+     *
+     * @param fullShortUrl 完整短链接
+     * @param gid 短链接所属分组；缓存命中时可能为空，需要反查跳转表
+     * @param statsRecord 访问时采集到的浏览器、IP、UV/UIP 等信息
+     */
     public void actualSaveShortLinkStats(String fullShortUrl, String gid, ShortLinkStatsRecordDTO statsRecord) {
         fullShortUrl = Optional.ofNullable(fullShortUrl).orElse(statsRecord.getFullShortUrl());
         // 访问统计读取 gid 时，要和“短链变更分组”的写操作互斥，避免统计写到旧分组。
@@ -141,6 +163,7 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
             Map<String, Object> localeParamMap = new HashMap<>();
             localeParamMap.put("key", statsLocaleAmapKey);
             localeParamMap.put("ip", statsRecord.getRemoteAddr());
+            // 用 IP 调第三方服务解析地域。生产系统里要考虑失败降级、超时、限流和成本。
             String localeResultStr = HttpUtil.get(AMAP_REMOTE_URL, localeParamMap);
             JSONObject localeResultObj = JSON.parseObject(localeResultStr);
             String infoCode = localeResultObj.getString("infocode");

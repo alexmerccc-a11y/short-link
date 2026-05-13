@@ -17,8 +17,12 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * 短链接监控状态保存消息队列生产者
- * 
+ * 短链接访问统计消息生产者。
+ *
+ * <p>短链跳转接口对响应时间非常敏感，不能在请求线程里同步更新多张统计表。
+ * 因此跳转时只构造统计消息并发送到 RocketMQ，由消费者异步落库。</p>
+ *
+ * <p>这是一种典型的“主链路快返回，旁路链路异步处理”的设计。</p>
  */
 @Slf4j
 @Component
@@ -31,7 +35,10 @@ public class ShortLinkStatsSaveProducer {
     private String statsSaveTopic;
 
     /**
-     * 发送延迟消费短链接统计
+     * 发送短链接访问统计消息。
+     *
+     * <p>producerMap 中包含 fullShortUrl、gid、statsRecord 等字段。
+     * 这里额外生成 keys 作为消息幂等标识，消费者会用它防止重复消费导致统计重复累加。</p>
      */
     public void send(Map<String, String> producerMap) {
         // keys 是这条统计消息的业务幂等标识，消费者会用它防止 RocketMQ 重复投递导致重复累加。

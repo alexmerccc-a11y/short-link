@@ -34,8 +34,15 @@ import java.util.Optional;
 import static com.nageoffer.shortlink.admin.common.constant.RedisCacheConstant.LOCK_GROUP_CREATE_KEY;
 
 /**
- * 短链接分组接口实现层
- * 
+ * 短链接分组服务实现。
+ *
+ * <p>分组看起来是简单 CRUD，但这里包含几个系统设计点：</p>
+ * <ul>
+ *     <li>用户隔离：所有查询/更新都带 username，避免横向越权；</li>
+ *     <li>并发创建：同一用户创建分组时加分布式锁，避免超过最大分组数；</li>
+ *     <li>跨模块协作：查询分组列表时调用 project 模块统计每个 gid 下的短链数量；</li>
+ *     <li>短标识设计：gid 使用短随机字符串，作为后续短链表的分组维度。</li>
+ * </ul>
  */
 @Slf4j
 @Service
@@ -50,11 +57,13 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, GroupDO> implemen
 
     @Override
     public void saveGroup(String groupName) {
+        // 管理端主动创建分组时，用户名来自当前请求上下文。
         saveGroup(UserContext.getUsername(), groupName);
     }
 
     @Override
     public void saveGroup(String username, String groupName) {
+        // 同一个用户的分组数量有限制，因此创建分组需要串行化检查“当前已有数量”。
         RLock lock = redissonClient.getLock(String.format(LOCK_GROUP_CREATE_KEY, username));
         lock.lock();
         try {
@@ -69,6 +78,7 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, GroupDO> implemen
             do {
                 gid = RandomGenerator.generateRandom();
             } while (!hasGid(username, gid));
+            // gid 是分组在系统内的业务标识，后续短链、统计、回收站都会围绕 gid 查询。
             GroupDO groupDO = GroupDO.builder()
                     .gid(gid)
                     .sortOrder(0)
@@ -83,6 +93,7 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, GroupDO> implemen
 
     @Override
     public List<ShortLinkGroupRespDTO> listGroup() {
+        // 分组归属于用户，所以必须带上 UserContext 中的 username 查询。
         LambdaQueryWrapper<GroupDO> queryWrapper = Wrappers.lambdaQuery(GroupDO.class)
                 .eq(GroupDO::getDelFlag, 0)
                 .eq(GroupDO::getUsername, UserContext.getUsername())
@@ -90,6 +101,7 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, GroupDO> implemen
         List<GroupDO> groupDOList = baseMapper.selectList(queryWrapper);
         Result<List<ShortLinkGroupCountQueryRespDTO>> listResult = shortLinkActualRemoteService
                 .listGroupShortLinkCount(groupDOList.stream().map(GroupDO::getGid).toList());
+        // admin 模块只维护分组元数据，短链数量由 project 模块计算后再合并到返回 DTO。
         List<ShortLinkGroupRespDTO> shortLinkGroupRespDTOList = BeanUtil.copyToList(groupDOList, ShortLinkGroupRespDTO.class);
         shortLinkGroupRespDTOList.forEach(each -> {
             Optional<ShortLinkGroupCountQueryRespDTO> first = listResult.getData().stream()
@@ -102,6 +114,7 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, GroupDO> implemen
 
     @Override
     public void updateGroup(ShortLinkGroupUpdateReqDTO requestParam) {
+        // username + gid + delFlag 是更新条件，防止用户修改到别人分组或已删除分组。
         LambdaUpdateWrapper<GroupDO> updateWrapper = Wrappers.lambdaUpdate(GroupDO.class)
                 .eq(GroupDO::getUsername, UserContext.getUsername())
                 .eq(GroupDO::getGid, requestParam.getGid())
@@ -113,6 +126,7 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, GroupDO> implemen
 
     @Override
     public void deleteGroup(String gid) {
+        // 分组删除采用逻辑删除。真实业务中通常还需要校验分组下是否存在短链。
         LambdaUpdateWrapper<GroupDO> updateWrapper = Wrappers.lambdaUpdate(GroupDO.class)
                 .eq(GroupDO::getUsername, UserContext.getUsername())
                 .eq(GroupDO::getGid, gid)
@@ -124,6 +138,7 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, GroupDO> implemen
 
     @Override
     public void sortGroup(List<ShortLinkGroupSortReqDTO> requestParam) {
+        // 排序是批量局部更新，不涉及短链数据迁移，所以逐条更新 sortOrder 即可。
         requestParam.forEach(each -> {
             GroupDO groupDO = GroupDO.builder()
                     .sortOrder(each.getSortOrder())
@@ -137,6 +152,7 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, GroupDO> implemen
     }
 
     private boolean hasGid(String username, String gid) {
+        // gid 需要在当前用户维度内唯一。这里返回 true 表示“该 gid 尚未被占用”。
         LambdaQueryWrapper<GroupDO> queryWrapper = Wrappers.lambdaQuery(GroupDO.class)
                 .eq(GroupDO::getGid, gid)
                 .eq(GroupDO::getUsername, Optional.ofNullable(username).orElse(UserContext.getUsername()));

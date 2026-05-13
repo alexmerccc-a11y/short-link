@@ -43,8 +43,19 @@ import static com.nageoffer.shortlink.admin.common.enums.UserErrorCodeEnum.USER_
 import static com.nageoffer.shortlink.admin.common.enums.UserErrorCodeEnum.USER_SAVE_ERROR;
 
 /**
- * 用户接口实现层
- * 
+ * 用户领域服务实现。
+ *
+ * <p>这个类是学习项目用户模块时最值得精读的地方，因为它把几类典型后端设计问题放在一起：</p>
+ * <ul>
+ *     <li>读写数据库：通过 MyBatis-Plus 的 BaseMapper 完成用户表操作；</li>
+ *     <li>缓存穿透：用 Redisson BloomFilter 过滤明显不存在的用户名；</li>
+ *     <li>并发注册：用 Redisson 分布式锁 + 数据库唯一索引兜底；</li>
+ *     <li>登录状态：用 Redis Hash 保存 token 与用户信息；</li>
+ *     <li>模块联动：注册成功后调用 GroupService 创建默认分组。</li>
+ * </ul>
+ *
+ * <p>从系统设计角度看，这里不是简单 CRUD，而是在用户生命周期里把缓存、并发、会话、
+ * 默认资源初始化这些工程问题串了起来。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -64,6 +75,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
 
     @Override
     public UserRespDTO getUserByUsername(String username) {
+        // 查询用户资料直接走数据库：用户信息属于强一致性要求较高的数据，修改后应立即可见。
         LambdaQueryWrapper<UserDO> queryWrapper = Wrappers.lambdaQuery(UserDO.class)
                 .eq(UserDO::getUsername, username);
         UserDO userDO = baseMapper.selectOne(queryWrapper);
@@ -84,6 +96,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
 
     @Override
     public void register(UserRegisterReqDTO requestParam) {
+        // 第一层快速判断：布隆过滤器说“可能存在”时，直接拒绝注册，减少数据库压力。
         if (!hasUsername(requestParam.getUsername())) {
             throw new ClientException(USER_NAME_EXIST);
         }
@@ -94,6 +107,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
             throw new ClientException(USER_NAME_EXIST);
         }
         try {
+            // BeanUtil 把请求 DTO 转成数据库 DO。这里依赖字段同名映射，适合简单对象转换。
             int inserted = baseMapper.insert(BeanUtil.toBean(requestParam, UserDO.class));
             if (inserted < 1) {
                 throw new ClientException(USER_SAVE_ERROR);
@@ -111,6 +125,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserDO> implements 
 
     @Override
     public void update(UserUpdateReqDTO requestParam) {
+        // 横向越权防护：只能修改自己的用户信息，不能在请求体里换个 username 修改别人资料。
         if (!Objects.equals(requestParam.getUsername(), UserContext.getUsername())) {
             throw new ClientException("当前登录用户修改请求异常");
         }

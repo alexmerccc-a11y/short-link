@@ -48,8 +48,14 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 短链接监控接口实现层
- * 
+ * 短链接监控统计查询实现。
+ *
+ * <p>这个类的主要职责是把底层多张统计表的数据组装成前端图表需要的 DTO。
+ * 它不负责写统计数据，写入由 {@code ShortLinkStatsSaveConsumer} 处理。</p>
+ *
+ * <p>阅读这个类时建议关注“统计维度拆表”的设计：
+ * 基础 PV/UV/UIP、地区、浏览器、操作系统、设备、网络、访问日志分别落在不同表中，
+ * 查询时再按页面需要聚合。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -65,6 +71,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
 
     @Override
     public ShortLinkStatsRespDTO oneShortLinkStats(ShortLinkStatsReqDTO requestParam) {
+        // 单链统计以 gid + fullShortUrl + 时间范围为过滤条件。
         List<LinkAccessStatsDO> listStatsByShortLink = linkAccessStatsMapper.listStatsByShortLink(requestParam);
         if (CollUtil.isEmpty(listStatsByShortLink)) {
             return null;
@@ -261,6 +268,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
 
     @Override
     public ShortLinkStatsRespDTO groupShortLinkStats(ShortLinkGroupStatsReqDTO requestParam) {
+        // 分组统计只按 gid + 时间范围聚合，不限定某一条 fullShortUrl。
         List<LinkAccessStatsDO> listStatsByGroup = linkAccessStatsMapper.listStatsByGroup(requestParam);
         if (CollUtil.isEmpty(listStatsByGroup)) {
             return null;
@@ -424,6 +432,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
 
     @Override
     public IPage<ShortLinkStatsAccessRecordRespDTO> shortLinkStatsAccessRecord(ShortLinkStatsAccessRecordReqDTO requestParam) {
+        // 单链访问记录直接查访问日志表，再补充新老访客类型。
         LambdaQueryWrapper<LinkAccessLogsDO> queryWrapper = Wrappers.lambdaQuery(LinkAccessLogsDO.class)
                 .eq(LinkAccessLogsDO::getGid, requestParam.getGid())
                 .eq(LinkAccessLogsDO::getFullShortUrl, requestParam.getFullShortUrl())
@@ -443,6 +452,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                 userAccessLogsList
         );
         actualResult.getRecords().forEach(each -> {
+            // uvType 根据用户在时间范围内是否首次出现判断，前端用它区分新访客/旧访客。
             String uvType = uvTypeList.stream()
                     .filter(item -> Objects.equals(each.getUser(), item.get("user")))
                     .findFirst()
@@ -456,6 +466,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
 
     @Override
     public IPage<ShortLinkStatsAccessRecordRespDTO> groupShortLinkStatsAccessRecord(ShortLinkGroupStatsAccessRecordReqDTO requestParam) {
+        // 分组访问记录不限定 fullShortUrl，返回该 gid 下所有短链访问日志。
         LambdaQueryWrapper<LinkAccessLogsDO> queryWrapper = Wrappers.lambdaQuery(LinkAccessLogsDO.class)
                 .eq(LinkAccessLogsDO::getGid, requestParam.getGid())
                 .between(LinkAccessLogsDO::getCreateTime, requestParam.getStartDate(), requestParam.getEndDate())

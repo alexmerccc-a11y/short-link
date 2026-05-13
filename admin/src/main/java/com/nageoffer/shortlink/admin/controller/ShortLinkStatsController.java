@@ -16,8 +16,10 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * 短链接监控控制层
- * 
+ * 管理端短链接监控查询接口。
+ *
+ * <p>统计数据由 project 模块维护，admin 模块只提供后台路径并通过 Feign 转发。
+ * 这样前端统一访问 /admin/v1 路径，后端仍然保持统计能力归属于 project。</p>
  */
 @RestController(value = "shortLinkStatsControllerByAdmin")
 @RequiredArgsConstructor
@@ -26,7 +28,9 @@ public class ShortLinkStatsController {
     private final ShortLinkActualRemoteService shortLinkActualRemoteService;
 
     /**
-     * 访问单个短链接指定时间内监控数据
+     * 查询单个短链接的统计看板数据。
+     *
+     * <p>按 fullShortUrl + gid + 时间范围查询。</p>
      */
     @GetMapping("/api/short-link/admin/v1/stats")
     public Result<ShortLinkStatsRespDTO> shortLinkStats(ShortLinkStatsReqDTO requestParam) {
@@ -34,7 +38,9 @@ public class ShortLinkStatsController {
     }
 
     /**
-     * 访问分组短链接指定时间内监控数据
+     * 查询分组维度的统计看板数据。
+     *
+     * <p>按 gid + 时间范围聚合该分组下所有短链。</p>
      */
     @GetMapping("/api/short-link/admin/v1/stats/group")
     public Result<ShortLinkStatsRespDTO> groupShortLinkStats(ShortLinkGroupStatsReqDTO requestParam) {
@@ -42,7 +48,9 @@ public class ShortLinkStatsController {
     }
 
     /**
-     * 访问单个短链接指定时间内访问记录监控数据
+     * 查询单个短链接访问明细。
+     *
+     * <p>用于后台查看具体访问日志。</p>
      */
     @GetMapping("/api/short-link/admin/v1/stats/access-record")
     public Result<Page<ShortLinkStatsAccessRecordRespDTO>> shortLinkStatsAccessRecord(ShortLinkStatsAccessRecordReqDTO requestParam) {
@@ -50,7 +58,9 @@ public class ShortLinkStatsController {
     }
 
     /**
-     * 访问分组短链接指定时间内访问记录监控数据
+     * 查询分组维度访问明细。
+     *
+     * <p>用于后台查看某个分组下所有短链的访问日志。</p>
      */
     @GetMapping("/api/short-link/admin/v1/stats/access-record/group")
     public Result<Page<ShortLinkStatsAccessRecordRespDTO>> groupShortLinkStatsAccessRecord(ShortLinkGroupStatsAccessRecordReqDTO requestParam) {

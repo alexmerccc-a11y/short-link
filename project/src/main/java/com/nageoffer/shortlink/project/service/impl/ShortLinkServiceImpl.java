@@ -98,8 +98,15 @@ import static com.nageoffer.shortlink.project.common.constant.RedisKeyConstant.S
 import static com.nageoffer.shortlink.project.common.constant.RedisKeyConstant.SHORT_LINK_STATS_UV_KEY;
 
 /**
- * 短链接接口实现层
- * 
+ * 短链接核心服务实现。
+ *
+ * <p>这个类是 project 模块的主干，建议学习时按以下顺序阅读：</p>
+ * <ol>
+ *     <li>{@link #createShortLink(ShortLinkCreateReqDTO)}：理解短链如何生成、如何防重复、如何预热缓存；</li>
+ *     <li>{@link #restoreUrl(String, ServletRequest, ServletResponse)}：理解高并发跳转链路如何防穿透、防击穿；</li>
+ *     <li>{@link #updateShortLink(ShortLinkUpdateReqDTO)}：理解分片键 gid 变更为什么需要读写锁和数据迁移；</li>
+ *     <li>{@link #shortLinkStats(String, String, ShortLinkStatsRecordDTO)}：理解统计为什么异步化到 RocketMQ。</li>
+ * </ol>
  */
 @Slf4j
 @Service
@@ -197,6 +204,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
 
     @Override
     public ShortLinkCreateRespDTO createShortLinkByLock(ShortLinkCreateReqDTO requestParam) {
+        // 这个方法保留了“全局分布式锁创建短链”的思路，便于和 createShortLink 的布隆过滤器方案对比。
         verificationWhitelist(requestParam.getOriginUrl());
         String fullShortUrl;
         // 为什么说布隆过滤器性能远胜于分布式锁？详情查看：https://nageoffer.com/shortlink/question
@@ -252,6 +260,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
 
     @Override
     public ShortLinkBatchCreateRespDTO batchCreateShortLink(ShortLinkBatchCreateReqDTO requestParam) {
+        // 批量创建不单独发明一套规则，而是循环复用单个创建接口，保证白名单、判重、缓存预热逻辑一致。
         List<String> originUrls = requestParam.getOriginUrls();
         List<String> describes = requestParam.getDescribes();
         List<ShortLinkBaseInfoRespDTO> result = new ArrayList<>();
@@ -443,6 +452,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
 
     @Override
     public IPage<ShortLinkPageRespDTO> pageShortLink(ShortLinkPageReqDTO requestParam) {
+        // 复杂分页查询交给 Mapper XML，Service 只负责把 DO 转成前端需要的 DTO。
         IPage<ShortLinkDO> resultPage = baseMapper.pageLink(requestParam);
         return resultPage.convert(each -> {
             ShortLinkPageRespDTO result = BeanUtil.toBean(each, ShortLinkPageRespDTO.class);
@@ -453,6 +463,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
 
     @Override
     public List<ShortLinkGroupCountQueryRespDTO> listGroupShortLinkCount(List<String> requestParam) {
+        // 聚合多个 gid 的短链数量，供 admin 分组列表一次性展示，避免每个分组单独查一次。
         QueryWrapper<ShortLinkDO> queryWrapper = Wrappers.query(new ShortLinkDO())
                 .select("gid as gid, count(*) as shortLinkCount")
                 .in("gid", requestParam)
@@ -540,6 +551,12 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         }
     }
 
+    /**
+     * 构建访问统计记录，并给新访客写入 UV Cookie。
+     *
+     * <p>PV 是每次访问都 +1；UV 以浏览器 Cookie 识别；UIP 以真实 IP 识别。
+     * Redis Set 用来判断某个 uv/ip 是否第一次访问当前短链，从而决定本次是否增加 UV/UIP。</p>
+     */
     private ShortLinkStatsRecordDTO buildLinkStatsRecordAndSetUser(String fullShortUrl, ServletRequest request, ServletResponse response) {
         AtomicBoolean uvFirstFlag = new AtomicBoolean();
         Cookie[] cookies = ((HttpServletRequest) request).getCookies();
@@ -600,6 +617,12 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         shortLinkStatsSaveProducer.send(producerMap);
     }
 
+    /**
+     * 生成短链接后缀。
+     *
+     * <p>实现思路是“原始链接 + 随机 UUID -> 哈希 -> Base62”。随机 UUID 用来让同一个原始链接
+     * 多次生成时也能得到不同短码；布隆过滤器用于快速判断短码是否可能已经存在。</p>
+     */
     private String generateSuffix(ShortLinkCreateReqDTO requestParam) {
         int customGenerateCount = 0;
         String shorUri;
@@ -622,6 +645,12 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         return shorUri;
     }
 
+    /**
+     * 通过数据库查询判重生成短链接后缀。
+     *
+     * <p>这个方法配合分布式锁使用。因为全局锁已经串行化创建流程，所以可以直接查库判重。
+     * 它主要用于教学对比，不是高并发下的首选方案。</p>
+     */
     private String generateSuffixByLock(ShortLinkCreateReqDTO requestParam) {
         int customGenerateCount = 0;
         String shorUri;
@@ -646,6 +675,12 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         return shorUri;
     }
 
+    /**
+     * 获取目标网站 favicon。
+     *
+     * <p>短链列表展示网站图标会更友好。这里用 Jsoup 抓取网页中的 icon link。
+     * 注意这是外部网络调用，生产系统通常需要超时控制、失败降级和异步化。</p>
+     */
     @SneakyThrows
     private String getFavicon(String url) {
         URL targetUrl = new URL(url);
@@ -663,6 +698,12 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         return null;
     }
 
+    /**
+     * 校验原始链接是否在允许跳转的域名白名单中。
+     *
+     * <p>短链接系统如果开放任意跳转，容易被用于钓鱼、恶意推广或绕过安全策略。
+     * 演示环境通过白名单限制可生成的目标域名。</p>
+     */
     private void verificationWhitelist(String originUrl) {
         Boolean enable = gotoDomainWhiteListConfiguration.getEnable();
         if (enable == null || !enable) {

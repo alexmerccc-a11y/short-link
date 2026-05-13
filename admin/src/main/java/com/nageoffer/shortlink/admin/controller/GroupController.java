@@ -21,8 +21,12 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 /**
- * 短链接分组控制层
- * 
+ * 短链接分组 HTTP 接口。
+ *
+ * <p>分组是管理端的核心组织维度：用户创建的短链接都挂在某个 gid 下，
+ * 后续分页查询、统计查看、回收站筛选也都会围绕 gid 展开。</p>
+ *
+ * <p>Controller 仍然保持薄层，只负责接收请求和调用 {@link GroupService}。</p>
  */
 @RestController
 @RequiredArgsConstructor
@@ -31,7 +35,9 @@ public class GroupController {
     private final GroupService groupService;
 
     /**
-     * 新增短链接分组
+     * 新增当前登录用户的短链接分组。
+     *
+     * <p>当前用户名不从请求体传入，而是由 UserContext 提供，避免前端伪造 username。</p>
      */
     @PostMapping("/api/short-link/admin/v1/group")
     public Result<Void> save(@RequestBody ShortLinkGroupSaveReqDTO requestParam) {
@@ -40,7 +46,9 @@ public class GroupController {
     }
 
     /**
-     * 查询短链接分组集合
+     * 查询当前用户的短链接分组集合。
+     *
+     * <p>返回结果会额外携带每个分组下的短链数量，这个数量来自 project 模块。</p>
      */
     @GetMapping("/api/short-link/admin/v1/group")
     public Result<List<ShortLinkGroupRespDTO>> listGroup() {
@@ -48,7 +56,9 @@ public class GroupController {
     }
 
     /**
-     * 修改短链接分组名称
+     * 修改短链接分组名称。
+     *
+     * <p>Service 层会同时按 username 和 gid 定位记录，避免跨用户修改分组。</p>
      */
     @PutMapping("/api/short-link/admin/v1/group")
     public Result<Void> updateGroup(@RequestBody ShortLinkGroupUpdateReqDTO requestParam) {
@@ -57,7 +67,9 @@ public class GroupController {
     }
 
     /**
-     * 删除短链接分组
+     * 删除短链接分组。
+     *
+     * <p>这里是逻辑删除，只更新 delFlag。这样历史短链和统计数据仍然可以保留。</p>
      */
     @DeleteMapping("/api/short-link/admin/v1/group")
     public Result<Void> updateGroup(@RequestParam String gid) {
@@ -66,7 +78,9 @@ public class GroupController {
     }
 
     /**
-     * 排序短链接分组
+     * 批量调整分组排序。
+     *
+     * <p>前端拖拽排序后提交 gid + sortOrder 列表，后端逐条更新。</p>
      */
     @PostMapping("/api/short-link/admin/v1/group/sort")
     public Result<Void> sortGroup(@RequestBody List<ShortLinkGroupSortReqDTO> requestParam) {

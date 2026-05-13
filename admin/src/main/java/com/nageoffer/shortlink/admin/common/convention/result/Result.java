@@ -9,8 +9,12 @@ import java.io.Serial;
 import java.io.Serializable;
 
 /**
- * 全局返回对象
- * 
+ * 统一接口返回对象。
+ *
+ * <p>后端接口统一返回 {@code code/message/data/requestId}，前端就不需要为不同接口写不同的解析逻辑。
+ * 这是企业项目中非常常见的 API 约定。</p>
+ *
+ * @param <T> data 的真实类型
  */
 @Data
 @Accessors(chain = true)
@@ -44,6 +48,12 @@ public class Result<T> implements Serializable {
      */
     private String requestId;
 
+    /**
+     * 判断当前响应是否为业务成功。
+     *
+     * <p>这里判断的是业务 code，不是 HTTP 状态码。项目里很多异常也会返回 HTTP 200，
+     * 但 code 不是 0，前端要按 code 判断业务是否成功。</p>
+     */
     public boolean isSuccess() {
         return SUCCESS_CODE.equals(code);
     }

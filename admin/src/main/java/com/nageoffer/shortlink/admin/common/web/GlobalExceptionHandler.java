@@ -24,8 +24,10 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * 全局异常处理器
- * 
+ * admin 模块全局异常处理器。
+ *
+ * <p>Controller 或 Service 抛出的异常会在这里被统一转换成 Result。
+ * 这样业务代码可以专注抛异常，不需要每个接口都 try/catch 并手写错误响应。</p>
  */
 @Component("globalExceptionHandlerByAdmin")
 @Slf4j
@@ -33,7 +35,9 @@ import java.util.Optional;
 public class GlobalExceptionHandler {
 
     /**
-     * 拦截参数验证异常
+     * 拦截参数验证异常。
+     *
+     * <p>例如 @Valid 校验失败时，取第一个字段错误返回给前端。</p>
      */
     @SneakyThrows
     @ExceptionHandler(value = MethodArgumentNotValidException.class)
@@ -48,7 +52,9 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 拦截应用内抛出的异常
+     * 拦截应用内主动抛出的业务异常。
+     *
+     * <p>业务异常已经带有错误码和错误消息，直接转换成统一返回对象即可。</p>
      */
     @ExceptionHandler(value = {AbstractException.class})
     public Result abstractException(HttpServletRequest request, AbstractException ex) {
@@ -61,7 +67,9 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 拦截未捕获异常
+     * 拦截未捕获异常。
+     *
+     * <p>这是兜底保护，避免异常堆栈直接暴露给前端。</p>
      */
     @ExceptionHandler(value = Throwable.class)
     public Result defaultErrorHandler(HttpServletRequest request, Throwable throwable) {
@@ -75,6 +83,9 @@ public class GlobalExceptionHandler {
         return Results.failure();
     }
 
+    /**
+     * 拼接完整请求 URL，日志排查时能看到 query string。
+     */
     private String getUrl(HttpServletRequest request) {
         if (StringUtils.isEmpty(request.getQueryString())) {
             return request.getRequestURL().toString();
