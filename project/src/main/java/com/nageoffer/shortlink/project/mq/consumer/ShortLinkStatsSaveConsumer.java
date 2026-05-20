@@ -64,6 +64,11 @@ import static com.nageoffer.shortlink.project.common.constant.ShortLinkConstant.
  * </ul>
  *
  * <p>它还处理两个关键工程问题：RocketMQ 重复投递的幂等控制，以及短链变更分组时的读写锁互斥。</p>
+ *
+ * <p>为什么统计写入要拆到 MQ？
+ * 一次短链访问至少可能更新基础统计、地域统计、浏览器统计、日志表、今日统计等多处数据。
+ * 如果这些操作都放在 HTTP 跳转线程里，用户点击短链的延迟会被数据库写入放大。
+ * 使用 MQ 后，跳转线程只负责发送消息，统计落库在后台慢慢完成。</p>
  */
 @Slf4j
 @Component
@@ -96,7 +101,9 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
         String keys = producerMap.get("keys");
         // 消费者先抢占幂等标识：第一次处理返回 true，重复投递返回 false。
         if (!messageQueueIdempotentHandler.isMessageProcessed(keys)) {
-            // 判断当前的这个消息流程是否执行完成
+            // 返回 false 有两种可能：
+            // 1. 之前已经完整消费成功，直接忽略；
+            // 2. 之前消费到一半失败，状态还不是完成，此时抛异常让 MQ 稍后重试。
             if (messageQueueIdempotentHandler.isAccomplish(keys)) {
                 return;
             }
@@ -107,17 +114,21 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
             if (StrUtil.isNotBlank(fullShortUrl)) {
                 String gid = producerMap.get("gid");
                 ShortLinkStatsRecordDTO statsRecord = JSON.parseObject(producerMap.get("statsRecord"), ShortLinkStatsRecordDTO.class);
+                // producerMap 只负责跨进程传输，真正的数据完整性和落库逻辑都在 actualSaveShortLinkStats 中。
                 actualSaveShortLinkStats(fullShortUrl, gid, statsRecord);
             }
         } catch (Throwable ex) {
             log.error("记录短链接监控消费异常", ex);
             try {
+                // 业务异常时删除“处理中”幂等标识，让 RocketMQ 重试时可以重新进入处理流程。
+                // 如果不删除，后续重投会一直认为这条消息已经被占用，导致统计丢失。
                 messageQueueIdempotentHandler.delMessageProcessed(keys);
             } catch (Throwable remoteEx) {
                 log.error("删除幂等标识错误", remoteEx);
             }
             throw ex;
         }
+        // 所有统计表写入完成后，再把幂等状态改为完成。重复投递看到完成状态就直接跳过。
         messageQueueIdempotentHandler.setAccomplish(keys);
     }
 
@@ -140,6 +151,7 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
         try {
             if (StrUtil.isBlank(gid)) {
                 // 缓存命中时跳转链路可能拿不到 gid，这里通过跳转表反查所属分组。
+                // 访问端只知道 fullShortUrl；管理端和统计端需要 gid，所以 t_link_goto 是二者之间的桥。
                 LambdaQueryWrapper<ShortLinkGotoDO> queryWrapper = Wrappers.lambdaQuery(ShortLinkGotoDO.class)
                         .eq(ShortLinkGotoDO::getFullShortUrl, fullShortUrl);
                 ShortLinkGotoDO shortLinkGotoDO = shortLinkGotoMapper.selectOne(queryWrapper);
@@ -148,6 +160,8 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
             int hour = DateUtil.hour(new Date(), true);
             Week week = DateUtil.dayOfWeekEnum(new Date());
             int weekValue = week.getIso8601Value();
+            // PV 每次访问都加 1；UV/UIP 只有 Redis Set 判断为首次出现时才加 1。
+            // 这样同一浏览器或同一 IP 重复访问，只增加 PV，不重复增加 UV/UIP。
             LinkAccessStatsDO linkAccessStatsDO = LinkAccessStatsDO.builder()
                     .pv(1)
                     .uv(statsRecord.getUvFirstFlag() ? 1 : 0)
@@ -172,6 +186,7 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
             if (StrUtil.isNotBlank(infoCode) && StrUtil.equals(infoCode, "10000")) {
                 String province = localeResultObj.getString("province");
                 boolean unknownFlag = StrUtil.equals(province, "[]");
+                // 高德接口可能返回 []，这里统一降级为“未知”，避免统计页面出现奇怪的空数组字符串。
                 LinkLocaleStatsDO linkLocaleStatsDO = LinkLocaleStatsDO.builder()
                         .province(actualProvince = unknownFlag ? actualProvince : province)
                         .city(actualCity = unknownFlag ? actualCity : localeResultObj.getString("city"))
@@ -184,6 +199,8 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
                         .build();
                 linkLocaleStatsMapper.shortLinkLocaleState(linkLocaleStatsDO);
             }
+            // 下面几张维度表的写法类似：每次访问 cnt=1，Mapper 的 SQL 负责 insert 或累加。
+            // 拆成多张表的好处是查询报表时可以直接按维度聚合，不必每次扫描访问日志明细。
             LinkOsStatsDO linkOsStatsDO = LinkOsStatsDO.builder()
                     .os(statsRecord.getOs())
                     .cnt(1)
@@ -228,6 +245,7 @@ public class ShortLinkStatsSaveConsumer implements RocketMQListener<Map<String, 
                     .fullShortUrl(fullShortUrl)
                     .build();
             // 访问日志保留明细，用于分页查看访问记录；上面的多张统计表用于图表聚合展示。
+            // 明细日志和聚合表同时存在，是典型的“写多份读模型”：牺牲一些写入复杂度，换取查询性能和页面体验。
             linkAccessLogsMapper.insert(linkAccessLogsDO);
             // 同步更新短链主体表上的累计 PV/UV/UIP，列表页可以直接展示汇总值。
             shortLinkMapper.incrementStats(gid, fullShortUrl, 1, statsRecord.getUvFirstFlag() ? 1 : 0, statsRecord.getUipFirstFlag() ? 1 : 0);

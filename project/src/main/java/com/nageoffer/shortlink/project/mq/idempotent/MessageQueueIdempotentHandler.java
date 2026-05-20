@@ -20,6 +20,11 @@ import java.util.concurrent.TimeUnit;
  *     <li>0：消息正在处理；</li>
  *     <li>1：消息已经处理完成。</li>
  * </ul>
+ *
+ * <p>为什么不只记录“处理过”？
+ * 因为消费者可能在写了一半数据库后异常退出。如果只要看到 key 存在就跳过，
+ * 这条消息后续重试也不会再处理，统计数据就丢了。
+ * 所以这里区分“处理中”和“已完成”，异常时删除处理中标识，让消息可以重试。</p>
  */
 @Component
 @RequiredArgsConstructor
@@ -42,6 +47,7 @@ public class MessageQueueIdempotentHandler {
         String key = IDEMPOTENT_KEY_PREFIX + messageId;
         // setIfAbsent 成功说明这是第一次处理该消息，值先置为 0，表示“处理中”。
         // 如果 RocketMQ 重复投递同一 keys，后续请求会因为 key 已存在而进入重复消费判断。
+        // 这里设置 2 分钟 TTL，是为了防止消费者进程异常退出后 key 永久停留在“处理中”。
         return Boolean.TRUE.equals(stringRedisTemplate.opsForValue().setIfAbsent(key, "0", 2, TimeUnit.MINUTES));
     }
 

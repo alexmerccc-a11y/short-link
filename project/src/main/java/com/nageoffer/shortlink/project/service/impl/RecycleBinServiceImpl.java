@@ -34,6 +34,10 @@ import static com.nageoffer.shortlink.project.common.constant.RedisKeyConstant.G
  * </ul>
  *
  * <p>每次状态变化都要考虑 Redis 跳转缓存，否则数据库状态变了但用户访问仍命中旧缓存。</p>
+ *
+ * <p>学习这里要把“回收站”和“删除”区分开：
+ * 移入回收站只是禁用跳转，数据仍然存在；从回收站移除才设置 delFlag。
+ * 这样用户误删时可以恢复，同时系统仍保留历史统计和短链记录。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -44,6 +48,7 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
     @Override
     public void saveRecycleBin(RecycleBinSaveReqDTO requestParam) {
         // 正常短链 -> 回收站：只更新 enableStatus，不物理删除数据。
+        // enableStatus=1 后，restoreUrl 查询正常短链时会因为 enableStatus 条件查不到记录，从而无法跳转。
         LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .eq(ShortLinkDO::getGid, requestParam.getGid())
@@ -76,6 +81,7 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
     @Override
     public void recoverRecycleBin(RecycleBinRecoverReqDTO requestParam) {
         // 回收站 -> 正常短链：enableStatus 改回 0。
+        // 这里没有重建正向跳转缓存，而是删除空值缓存；下一次访问时由 restoreUrl 查库并重建正向缓存。
         LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .eq(ShortLinkDO::getGid, requestParam.getGid())
@@ -92,6 +98,7 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
     @Override
     public void removeRecycleBin(RecycleBinRemoveReqDTO requestParam) {
         // 从回收站移除：记录 delTime 并设置 delFlag，实现可追溯的逻辑删除。
+        // 条件里要求 enableStatus=1，意味着只有已经在回收站里的短链才能被移除，避免直接删除正常短链。
         LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .eq(ShortLinkDO::getGid, requestParam.getGid())

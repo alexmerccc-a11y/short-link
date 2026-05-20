@@ -56,6 +56,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>阅读这个类时建议关注“统计维度拆表”的设计：
  * 基础 PV/UV/UIP、地区、浏览器、操作系统、设备、网络、访问日志分别落在不同表中，
  * 查询时再按页面需要聚合。</p>
+ *
+ * <p>这个类本质上是“读模型组装器”：底层 Mapper 负责把 SQL 聚合结果查出来，
+ * Service 负责补齐日期、计算比例、统一 DTO 结构。这样 Controller 不需要知道统计表如何设计。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -74,11 +77,13 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
         // 单链统计以 gid + fullShortUrl + 时间范围为过滤条件。
         List<LinkAccessStatsDO> listStatsByShortLink = linkAccessStatsMapper.listStatsByShortLink(requestParam);
         if (CollUtil.isEmpty(listStatsByShortLink)) {
+            // 没有基础统计数据时直接返回 null，前端可以按“暂无数据”处理。
+            // 这里没有返回全 0 对象，是项目作者选择的接口语义。
             return null;
         }
-        // 基础访问数据
+        // 基础访问数据：从访问日志或聚合 SQL 中得到总 PV、UV、UIP。
         LinkAccessStatsDO pvUvUidStatsByShortLink = linkAccessLogsMapper.findPvUvUidStatsByShortLink(requestParam);
-        // 基础访问详情
+        // 基础访问详情：前端趋势图需要连续日期，所以即使某天没有访问，也要补 0。
         List<ShortLinkStatsAccessDailyRespDTO> daily = new ArrayList<>();
         List<String> rangeDates = DateUtil.rangeToList(DateUtil.parse(requestParam.getStartDate()), DateUtil.parse(requestParam.getEndDate()), DateField.DAY_OF_MONTH).stream()
                 .map(DateUtil::formatDate)
@@ -103,7 +108,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                             .build();
                     daily.add(accessDailyRespDTO);
                 }));
-        // 地区访问详情（仅国内）
+        // 地区访问详情（仅国内）：把每个省份的访问量转成 cnt + ratio，便于前端画占比图。
         List<ShortLinkStatsLocaleCNRespDTO> localeCnStats = new ArrayList<>();
         List<LinkLocaleStatsDO> listedLocaleByShortLink = linkLocaleStatsMapper.listLocaleByShortLink(requestParam);
         int localeCnSum = listedLocaleByShortLink.stream()
@@ -119,7 +124,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                     .build();
             localeCnStats.add(localeCNRespDTO);
         });
-        // 小时访问详情
+        // 小时访问详情：固定返回 24 个点，没有访问的小时补 0，前端可以直接按下标渲染。
         List<Integer> hourStats = new ArrayList<>();
         List<LinkAccessStatsDO> listHourStatsByShortLink = linkAccessStatsMapper.listHourStatsByShortLink(requestParam);
         for (int i = 0; i < 24; i++) {
@@ -131,7 +136,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                     .orElse(0);
             hourStats.add(hourCnt);
         }
-        // 高频访问IP详情
+        // 高频访问 IP 详情：用于识别刷量、异常访问或主要访问来源。
         List<ShortLinkStatsTopIpRespDTO> topIpStats = new ArrayList<>();
         List<HashMap<String, Object>> listTopIpByShortLink = linkAccessLogsMapper.listTopIpByShortLink(requestParam);
         listTopIpByShortLink.forEach(each -> {
@@ -141,7 +146,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                     .build();
             topIpStats.add(statsTopIpRespDTO);
         });
-        // 一周访问详情
+        // 一周访问详情：固定返回周一到周日 7 个点。
         List<Integer> weekdayStats = new ArrayList<>();
         List<LinkAccessStatsDO> listWeekdayStatsByShortLink = linkAccessStatsMapper.listWeekdayStatsByShortLink(requestParam);
         for (int i = 1; i < 8; i++) {

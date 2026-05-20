@@ -107,6 +107,10 @@ import static com.nageoffer.shortlink.project.common.constant.RedisKeyConstant.S
  *     <li>{@link #updateShortLink(ShortLinkUpdateReqDTO)}：理解分片键 gid 变更为什么需要读写锁和数据迁移；</li>
  *     <li>{@link #shortLinkStats(String, String, ShortLinkStatsRecordDTO)}：理解统计为什么异步化到 RocketMQ。</li>
  * </ol>
+ *
+ * <p>短链系统的核心矛盾是：创建链路要保证唯一，跳转链路要足够快，统计链路不能拖慢跳转。
+ * 所以这里同时使用了数据库唯一索引、Redis 缓存、布隆过滤器、分布式锁和消息队列。
+ * 这些组件不是为了“炫技”，而是分别解决不同压力点。</p>
  */
 @Slf4j
 @Service
@@ -120,6 +124,11 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
      * 3. shortLinkGotoMapper：短链跳转表，按 fullShortUrl 分片，服务高并发跳转查询。
      * 4. Redis：保存短链跳转缓存、空值缓存、UV/UIP 集合。
      * 5. RocketMQ Producer：跳转链路只投递统计消息，具体落库由消费者异步完成。
+     *
+     * 注意两张短链表的设计：
+     * - t_link 偏管理端，查询条件经常是 gid、分页、状态、统计字段。
+     * - t_link_goto 偏访问端，查询条件几乎只有 fullShortUrl，用来快速找到 gid。
+     * 这种拆表不是因为字段放不下，而是为了让“管理查询”和“高频跳转”有不同的分片与索引模型。
      */
     private final RBloomFilter<String> shortUriCreateCachePenetrationBloomFilter;
     private final ShortLinkGotoMapper shortLinkGotoMapper;
@@ -145,6 +154,11 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
     public ShortLinkCreateRespDTO createShortLink(ShortLinkCreateReqDTO requestParam) {
         // 短链接接口的并发量有多少？如何测试？详情查看：https://nageoffer.com/shortlink/question
         // 创建短链的完整链路：白名单校验 -> 生成短码 -> 写主体表和跳转表 -> 预热 Redis -> 写布隆过滤器。
+        // 这里的顺序很重要：
+        // 1. 先校验目标链接，避免给非法域名生成短链；
+        // 2. 再生成短码，尽量通过布隆过滤器提前避开重复；
+        // 3. 写库成功后再写缓存和布隆过滤器，避免缓存里出现数据库没有的数据；
+        // 4. 整体加事务，保证 t_link 和 t_link_goto 两张表写入一致。
         verificationWhitelist(requestParam.getOriginUrl());
         String shortLinkSuffix = generateSuffix(requestParam);
         String fullShortUrl = StrBuilder.create(createShortLinkDefaultDomain)
@@ -180,13 +194,18 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
             // 短链接数据库分片键是如何考虑的？详情查看：https://nageoffer.com/shortlink/question
             shortLinkGotoMapper.insert(linkGotoDO);
         } catch (DuplicateKeyException ex) {
-            // 首先判断是否存在布隆过滤器，如果不存在直接新增
+            // 布隆过滤器存在误判，短码生成时认为“不存在”并不代表数据库一定没有。
+            // 所以这里仍然捕获数据库唯一索引冲突，数据库才是唯一性的最终裁判。
+            // 如果数据库已经存在但布隆过滤器没有这个值，说明过滤器漏加载了数据，顺手补进去。
             if (!shortUriCreateCachePenetrationBloomFilter.contains(fullShortUrl)) {
                 shortUriCreateCachePenetrationBloomFilter.add(fullShortUrl);
             }
             throw new ServiceException(String.format("短链接：%s 生成重复", fullShortUrl));
         }
         // 项目中短链接缓存预热是怎么做的？详情查看：https://nageoffer.com/shortlink/question
+        // 写库成功后立即把 fullShortUrl -> originUrl 放入 Redis。
+        // 这样新短链第一次被访问时可以直接命中缓存，不需要再查数据库。
+        // TTL 按短链有效期计算：永久短链可以给较长缓存，临时短链到期后缓存也应自然失效。
         stringRedisTemplate.opsForValue().set(
                 String.format(GOTO_SHORT_LINK_KEY, fullShortUrl),
                 requestParam.getOriginUrl(),
@@ -261,6 +280,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
     @Override
     public ShortLinkBatchCreateRespDTO batchCreateShortLink(ShortLinkBatchCreateReqDTO requestParam) {
         // 批量创建不单独发明一套规则，而是循环复用单个创建接口，保证白名单、判重、缓存预热逻辑一致。
+        // 这里采用“单条失败不影响其他条”的策略：某个原始链接创建失败只记录日志，继续处理后面的链接。
+        // 这更符合批量导入体验；如果业务要求强一致，也可以改成任意失败则整批回滚。
         List<String> originUrls = requestParam.getOriginUrls();
         List<String> describes = requestParam.getDescribes();
         List<ShortLinkBaseInfoRespDTO> result = new ArrayList<>();
@@ -291,6 +312,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
     public void updateShortLink(ShortLinkUpdateReqDTO requestParam) {
         verificationWhitelist(requestParam.getOriginUrl());
         // 修改短链先按“原分组 + 完整短链”定位记录，因为 t_link 按 gid 分片。
+        // 请求里同时携带 originGid 和 gid：originGid 用于找到旧记录，gid 表示要修改到的新分组。
         LambdaQueryWrapper<ShortLinkDO> queryWrapper = Wrappers.lambdaQuery(ShortLinkDO.class)
                 .eq(ShortLinkDO::getGid, requestParam.getOriginGid())
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
@@ -302,6 +324,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         }
         if (Objects.equals(hasShortLinkDO.getGid(), requestParam.getGid())) {
             // 分组不变时，直接在当前分片表更新短链属性。
+            // 这是简单路径：分片键没有变化，不需要迁移数据，也不需要改 t_link_goto 的 gid。
             LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                     .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                     .eq(ShortLinkDO::getGid, requestParam.getGid())
@@ -324,6 +347,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
             // 为什么监控表要加上Gid？不加的话是否就不存在读写锁？详情查看：https://nageoffer.com/shortlink/question
             // 分组变化意味着分片键变化：需要把旧分片数据逻辑删除，再在新分片插入一条新记录。
             // 读写锁用于保护分组变更和访问统计保存之间的数据一致性。
+            // 写锁期间，统计消费者的读锁会等待；否则可能出现“短链已经迁到新 gid，但访问统计仍写到旧 gid”的问题。
             RReadWriteLock readWriteLock = redissonClient.getReadWriteLock(String.format(LOCK_GID_UPDATE_KEY, requestParam.getFullShortUrl()));
             RLock rLock = readWriteLock.writeLock();
             rLock.lock();
@@ -338,6 +362,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                         .delTime(System.currentTimeMillis())
                         .build();
                 delShortLinkDO.setDelFlag(1);
+                // 旧分组记录不物理删除，而是逻辑删除并记录 delTime。
+                // 这样可以保留历史轨迹，也能配合分片表避免唯一键冲突。
                 baseMapper.update(delShortLinkDO, linkUpdateWrapper);
                 ShortLinkDO shortLinkDO = ShortLinkDO.builder()
                         .domain(createShortLinkDefaultDomain)
@@ -357,6 +383,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                         .delTime(0L)
                         .build();
                 baseMapper.insert(shortLinkDO);
+                // 今日统计表也带 gid。如果短链换分组，今日数据需要跟着迁移到新 gid，
+                // 否则列表页“今日访问量”会在旧分组里显示。
                 LambdaQueryWrapper<LinkStatsTodayDO> statsTodayQueryWrapper = Wrappers.lambdaQuery(LinkStatsTodayDO.class)
                         .eq(LinkStatsTodayDO::getFullShortUrl, requestParam.getFullShortUrl())
                         .eq(LinkStatsTodayDO::getGid, hasShortLinkDO.getGid())
@@ -377,6 +405,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                 shortLinkGotoMapper.deleteById(shortLinkGotoDO.getId());
                 shortLinkGotoDO.setGid(requestParam.getGid());
                 shortLinkGotoMapper.insert(shortLinkGotoDO);
+                // 下面这些统计表都带 gid，是为了支持“按分组查看统计”。
+                // 当短链归属分组变化时，历史统计也要迁移到新 gid，保证用户在新分组下能看到完整数据。
                 LambdaUpdateWrapper<LinkAccessStatsDO> linkAccessStatsUpdateWrapper = Wrappers.lambdaUpdate(LinkAccessStatsDO.class)
                         .eq(LinkAccessStatsDO::getFullShortUrl, requestParam.getFullShortUrl())
                         .eq(LinkAccessStatsDO::getGid, hasShortLinkDO.getGid())
@@ -441,9 +471,12 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         if (!Objects.equals(hasShortLinkDO.getValidDateType(), requestParam.getValidDateType())
                 || !Objects.equals(hasShortLinkDO.getValidDate(), requestParam.getValidDate())) {
             // 有效期变化后必须删除跳转缓存，让下一次访问重新按数据库状态重建缓存。
+            // 这里选择“删缓存”而不是“更新缓存”，是因为有效期变化会影响缓存 TTL，删除后重建更不容易出错。
             stringRedisTemplate.delete(String.format(GOTO_SHORT_LINK_KEY, requestParam.getFullShortUrl()));
             if (hasShortLinkDO.getValidDate() != null && hasShortLinkDO.getValidDate().before(new Date())) {
                 if (Objects.equals(requestParam.getValidDateType(), VailDateTypeEnum.PERMANENT.getType()) || requestParam.getValidDate().after(new Date())) {
+                    // 如果原来短链已经过期，访问时可能写过空值缓存。
+                    // 现在恢复为永久或未来有效期，就必须删掉空值缓存，否则仍会被误判为不存在。
                     stringRedisTemplate.delete(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, requestParam.getFullShortUrl()));
                 }
             }
@@ -481,6 +514,12 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         // 短链接接口的并发量有多少？如何测试？详情查看：https://nageoffer.com/shortlink/question
         // 面试中如何回答短链接是如何跳转长链接？详情查看：https://nageoffer.com/shortlink/question
         // 跳转链路是系统最高频链路，优先读 Redis；只有缓存未命中时才考虑布隆过滤器、空值缓存和数据库。
+        // 判断顺序是精心设计的：
+        // 1. Redis 正向缓存命中：最快路径，直接跳转；
+        // 2. 布隆过滤器不存在：直接拦截明显无效短链，防缓存穿透；
+        // 3. Redis 空值缓存命中：拦截布隆过滤器误判或数据库不存在的短链；
+        // 4. 分布式锁：缓存未命中但可能存在时，只允许一个线程查库并重建缓存；
+        // 5. 数据库兜底：确认短链状态、有效期和原始链接。
         String serverName = request.getServerName();
         String serverPort = Optional.of(request.getServerPort())
                 .filter(each -> !Objects.equals(each, 80))
@@ -488,9 +527,11 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                 .map(each -> ":" + each)
                 .orElse("");
         String fullShortUrl = serverName + serverPort + "/" + shortUri;
+        // fullShortUrl 必须和创建时写入的一致。域名、端口、shortUri 共同决定一条短链。
         String originalLink = stringRedisTemplate.opsForValue().get(String.format(GOTO_SHORT_LINK_KEY, fullShortUrl));
         if (StrUtil.isNotBlank(originalLink)) {
             // 缓存命中时立即记录统计并跳转，避免访问链路被数据库拖慢。
+            // 这里 gid 传 null，是因为缓存值只有 originUrl；消费者会通过 t_link_goto 反查 gid。
             ShortLinkStatsRecordDTO statsRecord = buildLinkStatsRecordAndSetUser(fullShortUrl, request, response);
             shortLinkStats(fullShortUrl, null, statsRecord);
             ((HttpServletResponse) response).sendRedirect(originalLink);
@@ -512,6 +553,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         RLock lock = redissonClient.getLock(String.format(LOCK_GOTO_SHORT_LINK_KEY, fullShortUrl));
         lock.lock();
         try {
+            // 获取锁后必须再次查缓存。这是典型 double-check：
+            // 可能当前线程等待锁期间，其他线程已经完成了数据库查询并重建缓存。
             originalLink = stringRedisTemplate.opsForValue().get(String.format(GOTO_SHORT_LINK_KEY, fullShortUrl));
             if (StrUtil.isNotBlank(originalLink)) {
                 ShortLinkStatsRecordDTO statsRecord = buildLinkStatsRecordAndSetUser(fullShortUrl, request, response);
@@ -523,6 +566,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                     .eq(ShortLinkGotoDO::getFullShortUrl, fullShortUrl);
             ShortLinkGotoDO shortLinkGotoDO = shortLinkGotoMapper.selectOne(linkGotoQueryWrapper);
             if (shortLinkGotoDO == null) {
+                // t_link_goto 不存在，说明这条完整短链没有跳转映射。
+                // 写入短 TTL 空值缓存，避免相同无效短链在短时间内反复查库。
                 stringRedisTemplate.opsForValue().set(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, fullShortUrl), "-", 30, TimeUnit.MINUTES);
                 ((HttpServletResponse) response).sendRedirect("/page/notfound");
                 return;
@@ -534,6 +579,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                     .eq(ShortLinkDO::getEnableStatus, 0);
             ShortLinkDO shortLinkDO = baseMapper.selectOne(queryWrapper);
             if (shortLinkDO == null || (shortLinkDO.getValidDate() != null && shortLinkDO.getValidDate().before(new Date()))) {
+                // 主体记录不存在、被禁用、被删除或已过期，都不能跳转。
+                // 这里也写空值缓存，既防穿透，也能让过期短链快速失败。
                 stringRedisTemplate.opsForValue().set(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, fullShortUrl), "-", 30, TimeUnit.MINUTES);
                 ((HttpServletResponse) response).sendRedirect("/page/notfound");
                 return;
@@ -543,6 +590,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                     shortLinkDO.getOriginUrl(),
                     LinkUtil.getLinkCacheValidTime(shortLinkDO.getValidDate()), TimeUnit.MILLISECONDS
             );
+            // 数据库确认有效后，重建正向缓存，再记录统计并跳转。
+            // 这一次能拿到 shortLinkDO，所以 gid 可以直接传给统计消息，消费者少查一次 t_link_goto。
             ShortLinkStatsRecordDTO statsRecord = buildLinkStatsRecordAndSetUser(fullShortUrl, request, response);
             shortLinkStats(fullShortUrl, shortLinkDO.getGid(), statsRecord);
             ((HttpServletResponse) response).sendRedirect(shortLinkDO.getOriginUrl());
@@ -556,6 +605,9 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
      *
      * <p>PV 是每次访问都 +1；UV 以浏览器 Cookie 识别；UIP 以真实 IP 识别。
      * Redis Set 用来判断某个 uv/ip 是否第一次访问当前短链，从而决定本次是否增加 UV/UIP。</p>
+     *
+     * <p>这里没有直接写统计表，而是只构建统计 DTO。真正写库在 MQ 消费者中完成，
+     * 这样用户点击短链时感知到的延迟主要来自缓存查询和重定向，而不是多表写入。</p>
      */
     private ShortLinkStatsRecordDTO buildLinkStatsRecordAndSetUser(String fullShortUrl, ServletRequest request, ServletResponse response) {
         AtomicBoolean uvFirstFlag = new AtomicBoolean();
@@ -566,6 +618,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
             uv.set(UUID.fastUUID().toString());
             Cookie uvCookie = new Cookie("uv", uv.get());
             uvCookie.setMaxAge(60 * 60 * 24 * 30);
+            // Cookie path 绑定到当前短链路径，避免不同短链之间的 uv 标识互相污染。
             uvCookie.setPath(StrUtil.sub(fullShortUrl, fullShortUrl.indexOf("/"), fullShortUrl.length()));
             ((HttpServletResponse) response).addCookie(uvCookie);
             uvFirstFlag.set(Boolean.TRUE);
@@ -586,6 +639,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
             addResponseCookieTask.run();
         }
         String remoteAddr = LinkUtil.getActualIp(((HttpServletRequest) request));
+        // 下面这些维度来自 User-Agent、IP 和请求头解析，是统计报表的数据来源。
         String os = LinkUtil.getOs(((HttpServletRequest) request));
         String browser = LinkUtil.getBrowser(((HttpServletRequest) request));
         String device = LinkUtil.getDevice(((HttpServletRequest) request));
@@ -609,6 +663,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
     @Override
     public void shortLinkStats(String fullShortUrl, String gid, ShortLinkStatsRecordDTO statsRecord) {
         // 跳转接口只负责快速投递统计消息，不在请求线程里同步写多张统计表。
+        // 这里把复杂对象序列化成 JSON，是为了让 MQ 消息体保持简单 Map 结构。
         Map<String, String> producerMap = new HashMap<>();
         producerMap.put("fullShortUrl", fullShortUrl);
         producerMap.put("gid", gid);

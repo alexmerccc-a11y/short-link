@@ -40,6 +40,23 @@ import java.util.Objects;
  *
  * <p>它体现了一个常见微服务边界设计：认证在 Gateway 做，业务服务只接收网关注入的可信用户信息，
  * 不让每个业务服务都重复解析 token。</p>
+ *
+ * <p>请求链路可以按下面理解：</p>
+ * <pre>
+ * 浏览器/前端
+ *   -> 请求头携带 username、token
+ * Gateway TokenValidateGatewayFilterFactory
+ *   -> 校验白名单
+ *   -> 查询 Redis 登录态
+ *   -> 注入 userId、realName
+ * admin/project 服务
+ *   -> UserTransmitFilter 读取请求头
+ *   -> UserContext 保存当前登录用户
+ *   -> Controller/Service 执行业务
+ * </pre>
+ *
+ * <p>注意：token 不会继续放入 UserContext。token 是认证凭证，业务服务通常只需要知道“当前是谁”，
+ * 不应该把业务逻辑建立在 token 字符串本身上。</p>
  */
 @Component
 public class TokenValidateGatewayFilterFactory extends AbstractGatewayFilterFactory<Config> {
@@ -77,6 +94,7 @@ public class TokenValidateGatewayFilterFactory extends AbstractGatewayFilterFact
             if (!isPathInWhiteList(requestPath, requestMethod, config.getWhitePathList())) {
                 // 当前项目的客户端会同时传 username 和 token。
                 // token 的有效性由 Redis 中的 short-link:login:{username} 决定，而不是由 token 自身决定。
+                // 这和 JWT 最大区别在于：Redis 中删除登录态后，token 会立即失效，天然支持主动退出。
                 String username = request.getHeaders().getFirst("username");
                 String token = request.getHeaders().getFirst("token");
                 Object userInfo;
@@ -84,6 +102,8 @@ public class TokenValidateGatewayFilterFactory extends AbstractGatewayFilterFact
                     JSONObject userInfoJsonObject = JSON.parseObject(userInfo.toString());
                     // 鉴权通过后，网关把可信用户信息注入请求头，业务服务再通过过滤器写入 UserContext。
                     // realName 可能包含中文，所以这里先 URL 编码，避免请求头传输时出现字符问题。
+                    // 下游服务信任 userId/realName 的前提是：这些请求头只能由网关注入。
+                    // 生产环境需要保证外部流量不能绕过网关直连 admin/project。
                     ServerHttpRequest.Builder builder = exchange.getRequest().mutate().headers(httpHeaders -> {
                         httpHeaders.set("userId", userInfoJsonObject.getString("id"));
                         httpHeaders.set("realName", URLEncoder.encode(userInfoJsonObject.getString("realName"), StandardCharsets.UTF_8));
@@ -119,6 +139,8 @@ public class TokenValidateGatewayFilterFactory extends AbstractGatewayFilterFact
      */
     private boolean isPathInWhiteList(String requestPath, String requestMethod, List<String> whitePathList) {
         // 配置白名单用于登录、检查用户名等公开接口；注册接口在这里额外硬编码放行。
+        // startsWith 匹配比较宽松：配置 /api/foo 会同时放行 /api/foo/bar。
+        // 学习时要注意这种写法的便利性和风险；权限接口一般更适合精确匹配或 AntPathMatcher。
         return (!CollectionUtils.isEmpty(whitePathList) && whitePathList.stream().anyMatch(requestPath::startsWith)) || (Objects.equals(requestPath, "/api/short-link/admin/v1/user") && Objects.equals(requestMethod, "POST"));
     }
 }
