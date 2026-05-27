@@ -104,7 +104,7 @@
   </div>
   <el-dialog v-model="isWC" title="人机验证" width="40%" :before-close="handleClose">
     <div class="verification-flex">
-      <span>扫码下方二维码，关注后回复：link，获取拿个offer-SaaS短链接系统人机验证码</span>
+      <span>扫码下方二维码，关注后回复：link，获取Saas短链系统人机验证码</span>
       <img class="img" src="@/assets/png/公众号二维码.png" alt="">
       <el-form class="form" :model="verification" :rules="verificationRule" ref="verificationRef">
         <el-form-item prop="code" label="验证码">
@@ -333,7 +333,7 @@ const moveRef = ref() // 左右移动的切换按钮模块
 const changeLogin = () => {
   let domain = window.location.host
   if (domain === 'shortlink.magestack.cn' || domain === 'shortlink.nageoffer.com') {
-    ElMessage.warning('演示环境暂不支持注册')
+    ElMessage.warning('当前环境暂不支持注册')
     return
   }
   isLogin.value = !isLogin.value
