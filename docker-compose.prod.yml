@@ -1,0 +1,101 @@
+name: shortlink-prod
+
+services:
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: shortlink-nginx
+    depends_on:
+      - shortlink-gateway
+      - shortlink-aggregation
+    ports:
+      - "80:80"
+    volumes:
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./docker/frontend/dist-link:/usr/share/nginx/html:ro
+    restart: unless-stopped
+
+  shortlink-gateway:
+    image: alexmerccc/shortlink-gateway:1.0
+    container_name: shortlink-gateway
+    depends_on:
+      - redis
+      - shortlink-aggregation
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      JAVA_OPTS: -Xms96m -Xmx192m -Duser.timezone=Asia/Shanghai
+    restart: unless-stopped
+
+  shortlink-aggregation:
+    image: alexmerccc/shortlink-aggregation:1.0
+    container_name: shortlink-aggregation
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rmqbroker:
+        condition: service_started
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SHORT_LINK_DOMAIN_DEFAULT: 66.42.117.129
+      JAVA_OPTS: -Xms128m -Xmx384m -Ddatabase.env=docker -Duser.timezone=Asia/Shanghai
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.0
+    container_name: shortlink-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456
+      MYSQL_DATABASE: link
+      TZ: Asia/Shanghai
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./resources/database/link.sql:/docker-entrypoint-initdb.d/01-link.sql:ro
+      - ./resources/database/link-data.sql:/docker-entrypoint-initdb.d/02-link-data.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: shortlink-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  rmqnamesrv:
+    image: apache/rocketmq:5.3.2
+    container_name: shortlink-rmqnamesrv
+    command: sh mqnamesrv
+    environment:
+      JAVA_OPT_EXT: -Xms96m -Xmx128m -Xmn64m
+    restart: unless-stopped
+
+  rmqbroker:
+    image: apache/rocketmq:5.3.2
+    container_name: shortlink-rmqbroker
+    depends_on:
+      - rmqnamesrv
+    command: sh mqbroker -c /home/rocketmq/broker.conf
+    environment:
+      JAVA_OPT_EXT: -Xms128m -Xmx256m -Xmn64m
+    volumes:
+      - ./docker/rocketmq/broker-docker.conf:/home/rocketmq/broker.conf:ro
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+  redis-data:

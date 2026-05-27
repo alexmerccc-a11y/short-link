@@ -1,0 +1,36 @@
+spring:
+  data:
+    redis:
+      host: redis
+      port: 6379
+  cloud:
+    # Docker 单机部署直接用容器服务名转发，不依赖 Nacos 服务发现。
+    discovery:
+      enabled: false
+    service-registry:
+      auto-registration:
+        enabled: false
+    nacos:
+      discovery:
+        enabled: false
+        register-enabled: false
+        server-addr: nacos:8848
+    gateway:
+      routes:
+        - id: short-link-admin-aggregation-docker
+          uri: http://shortlink-aggregation:8003
+          predicates:
+            - Path=/api/short-link/admin/**
+          filters:
+            - name: TokenValidate
+              args:
+                whitePathList:
+                  - /api/short-link/admin/v1/user/login
+                  - /api/short-link/admin/v1/user/has-username
+
+        - id: short-link-project-aggregation-docker
+          uri: http://shortlink-aggregation:8003
+          predicates:
+            - Path=/api/short-link/**
+          filters:
+            - name: TokenValidate

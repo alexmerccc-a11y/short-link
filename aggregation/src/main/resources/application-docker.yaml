@@ -1,0 +1,29 @@
+spring:
+  data:
+    redis:
+      host: redis
+      port: 6379
+  cloud:
+    # 单机 Docker 部署时，gateway 可以通过容器服务名直连 aggregation，
+    # 不需要把服务注册到 Nacos。关闭自动注册可以避免小内存服务器上
+    # Nacos gRPC 连接尚未就绪时导致 Spring Boot 启动失败。
+    discovery:
+      enabled: false
+    service-registry:
+      auto-registration:
+        enabled: false
+    nacos:
+      discovery:
+        enabled: false
+        register-enabled: false
+        server-addr: nacos:8848
+
+aggregation:
+  remote-url: http://shortlink-aggregation:8003
+
+short-link:
+  domain:
+    default: ${SHORT_LINK_DOMAIN_DEFAULT:66.42.117.129}
+
+rocketmq:
+  name-server: rmqnamesrv:9876

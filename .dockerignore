@@ -1,0 +1,11 @@
+.git
+.idea
+.vscode
+**/target
+**/build
+console-vue/node_modules
+nginx-nageoffer-1.25.4
+nginx-nageoffer-1.25.4.zip
+*.log
+*.tmp
+.DS_Store

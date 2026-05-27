@@ -1,0 +1,40 @@
+name: shortlink-rocketmq
+
+services:
+  rmqnamesrv:
+    image: apache/rocketmq:5.3.2
+    container_name: shortlink-rmqnamesrv
+    command: sh mqnamesrv
+    ports:
+      - "9876:9876"
+    networks:
+      - rocketmq
+
+  rmqbroker:
+    image: apache/rocketmq:5.3.2
+    container_name: shortlink-rmqbroker
+    depends_on:
+      - rmqnamesrv
+    command: sh mqbroker -c /home/rocketmq/broker.conf
+    ports:
+      - "10909:10909"
+      - "10911:10911"
+    volumes:
+      - ./broker.conf:/home/rocketmq/broker.conf
+    networks:
+      - rocketmq
+  dashboard:
+    image: apacherocketmq/rocketmq-dashboard:latest
+    container_name: rocketmq-dashboard
+    depends_on:
+      - rmqnamesrv
+    ports:
+      - "8088:8082"
+    environment:
+      - JAVA_OPTS=-Drocketmq.namesrv.addr=rmqnamesrv:9876
+    networks:
+      - rocketmq
+    restart: always
+networks:
+  rocketmq:
+    driver: bridge
